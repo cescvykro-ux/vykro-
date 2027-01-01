@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Minimal window and event permissions for Vykro Studio; compiler, process, terminal, git, and network operations all go through Rust commands.","local":true,"windows":["main"],"permissions":["core:default"]}}

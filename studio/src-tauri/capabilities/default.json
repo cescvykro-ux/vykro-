@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal window and event permissions for Vykro Studio; compiler, process, terminal, git, and network operations all go through Rust commands.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

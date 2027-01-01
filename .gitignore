@@ -1,20 +1,26 @@
-/target
-/target-native/
-*.pdb
-
-# Frontend dependencies and build output
-node_modules/
+# Vykro Studio
+studio/node_modules/
 studio/dist/
-studio/dist-ssr/
-*.local
+studio/.vite/
+*.tsbuildinfo
 
-# Local package manager state and signing keys
-.vpm/
+# Broken nested git moved aside
+compiler/.git.backup-local/
 
-# Logs and OS files
+# Rust
+target/
+**/*.rs.bak
+
+# Logs
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS
 .DS_Store
 Thumbs.db
 
-# Preserved non-functional nested git metadata
-/compiler/.git.backup-local/
+# Tauri
+src-tauri/target/
+src-tauri/gen/
