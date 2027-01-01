@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod backend;
 pub mod cli;
+pub mod debugger;
 pub mod diagnostics;
 pub mod interpreter;
 pub mod ir;

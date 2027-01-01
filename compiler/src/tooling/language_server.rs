@@ -50,6 +50,10 @@ impl LanguageServer {
                             "documentFormattingProvider": true,
                             "documentSymbolProvider": true,
                             "hoverProvider": true,
+                            "completionProvider": {
+                                "triggerCharacters": ["."]
+                            },
+                            "workspaceSymbolProvider": true,
                             "definitionProvider": true,
                             "referencesProvider": true,
                             "renameProvider": true,
@@ -113,6 +117,33 @@ impl LanguageServer {
                     .and_then(|uri| self.documents.get(uri))
                     .map(|text| document_symbols(text))
                     .unwrap_or_default();
+                id.map(|id| response(id, Value::Array(symbols)))
+            }
+            "textDocument/completion" => {
+                let uri = request
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str);
+                let items = uri
+                    .and_then(|uri| self.documents.get(uri))
+                    .map(|text| completions(text))
+                    .unwrap_or_default();
+                id.map(|id| response(id, Value::Array(items)))
+            }
+            "workspace/symbol" => {
+                let query = request
+                    .pointer("/params/query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let mut symbols = Vec::new();
+                for text in self.documents.values() {
+                    for symbol in document_symbols(text) {
+                        let name = symbol["name"].as_str().unwrap_or("").to_lowercase();
+                        if query.is_empty() || name.contains(&query) {
+                            symbols.push(symbol);
+                        }
+                    }
+                }
                 id.map(|id| response(id, Value::Array(symbols)))
             }
             "textDocument/hover" => {
@@ -224,7 +255,8 @@ impl LanguageServer {
                 ));
             }
             if diagnostics.is_empty() {
-                for error in Analyzer::default().analyze(&program) {
+                let semantic_errors = Analyzer::default().analyze(&program);
+                for error in &semantic_errors {
                     diagnostics.push(diagnostic(
                         error.span.start_line,
                         error.span.start_column,
@@ -232,6 +264,17 @@ impl LanguageServer {
                         error.span.end_column,
                         &error.message,
                     ));
+                }
+                if semantic_errors.is_empty() {
+                    for error in crate::ownership::analyze(&program) {
+                        diagnostics.push(diagnostic(
+                            error.span.start_line,
+                            error.span.start_column,
+                            error.span.end_line,
+                            error.span.end_column,
+                            &error.message,
+                        ));
+                    }
                 }
             }
         }
@@ -341,6 +384,97 @@ fn format_document(text: &str) -> Result<Value, String> {
         },
         "newText": formatted
     }]))
+}
+
+fn completions(text: &str) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push = |label: String, kind: i32, detail: &str, insert_text: Option<String>| {
+        if label.is_empty() || !seen.insert(label.clone()) {
+            return;
+        }
+        let mut item = json!({
+            "label": label,
+            "kind": kind,
+            "detail": detail,
+        });
+        if let Some(insert) = insert_text {
+            item["insertText"] = json!(insert);
+            item["insertTextFormat"] = json!(2);
+        }
+        items.push(item);
+    };
+
+    const KEYWORDS: [&str; 17] = [
+        "do", "give", "let", "mut", "const", "when", "otherwise", "repeat", "times", "show",
+        "use", "record", "choice", "true", "false", "as", "with",
+    ];
+    for kw in KEYWORDS {
+        push(kw.to_string(), 14, "keyword", None);
+    }
+    push("assert".to_string(), 3, "builtin function assert(condition[, message])", Some("assert(${1:condition})".to_string()));
+
+    let mut lexer = Lexer::new(text);
+    let tokens = lexer.lex();
+    if lexer.errors().is_empty() {
+        let (program, parse_errors) = Parser::new(tokens).parse();
+        if parse_errors.is_empty() {
+            for item in &program.items {
+                match item {
+                    crate::ast::Item::Function(function) => {
+                        let labels: Vec<String> = function.parameters.iter().map(|p| p.name.clone()).collect();
+                        let detail = format!("do {}({})", function.name, labels.join(", "));
+                        let insert = if function.parameters.is_empty() {
+                            Some(format!("{}()", function.name))
+                        } else {
+                            let placeholders: Vec<String> = function
+                                .parameters
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| format!("${{{}:{}}}", i + 1, p.name))
+                                .collect();
+                            Some(format!("{}({})", function.name, placeholders.join(", ")))
+                        };
+                        push(function.name.clone(), 3, &detail, insert);
+                        for param in &function.parameters {
+                            push(param.name.clone(), 6, "parameter", None);
+                        }
+                    }
+                    crate::ast::Item::Let(binding) | crate::ast::Item::Const(binding) => {
+                        push(binding.name.clone(), 6, "binding", None);
+                    }
+                    crate::ast::Item::Mut(binding) => {
+                        push(binding.name.clone(), 6, "mutable binding", None);
+                    }
+                    crate::ast::Item::Record(record) => {
+                        push(record.name.clone(), 22, "record", None);
+                    }
+                    crate::ast::Item::Choice(choice) => {
+                        push(choice.name.clone(), 23, "choice", None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Include word-like identifiers already present in the buffer (e.g. inside incomplete code).
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else {
+            if current.len() >= 2 && current.as_bytes()[0].is_ascii_alphabetic() {
+                push(current.clone(), 6, "identifier in document", None);
+            }
+            current.clear();
+        }
+    }
+    if current.len() >= 2 && current.as_bytes()[0].is_ascii_alphabetic() {
+        push(current, 6, "identifier in document", None);
+    }
+    items
 }
 
 fn document_symbols(text: &str) -> Vec<Value> {

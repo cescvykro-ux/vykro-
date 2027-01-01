@@ -1,6 +1,6 @@
 use crate::VERSION;
 use crate::ast::Program;
-use crate::backend::{native, wasm};
+use crate::backend::{cranelift, native, wasm};
 use crate::diagnostics::Diagnostic;
 use crate::interpreter::Interpreter;
 use crate::ir::{lower_program, optimize, verify};
@@ -14,6 +14,7 @@ use crate::studio;
 use crate::tooling::formatter::format_program;
 use crate::tooling::language_server::LanguageServer;
 use crate::tooling::linter::lint;
+use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -28,9 +29,9 @@ pub fn run(args: Vec<String>) -> Result<(), Diagnostic> {
             println!("vykro {VERSION}");
             Ok(())
         }
-        Some("check") => check(args.get(1)),
+        Some("check") => check_dispatch(&args[1..]),
         Some("run") => execute_file(args.get(1)),
-        Some("build") => build_native(args.get(1)),
+        Some("build") => build_dispatch(&args[1..]),
         Some("target") => target(args.get(1), args.get(2)),
         Some("new") => new_project(args.get(1)),
         Some("init") => init_project(),
@@ -47,6 +48,7 @@ pub fn run(args: Vec<String>) -> Result<(), Diagnostic> {
         Some("lsp") => LanguageServer::new()
             .serve()
             .map_err(|error| Diagnostic::error(format!("language server failed: {error}"))),
+        Some("dap") => crate::debugger::serve_dap().map_err(Diagnostic::error),
         Some("studio") => studio_index(args.get(1)),
         Some("sign-lock") => sign_project_lock(),
         Some("verify-lock") => verify_project_lock(),
@@ -62,9 +64,9 @@ fn print_help() {
          \n\
          Usage:\n\
          \tvykro --version\n\
-         \tvykro check <file.vyk>\n\
+         \tvykro check [--json] [--ir] <file.vyk>\n\
          \tvykro run <file.vyk>\n\
-         \tvykro build <file.vyk>\n\
+         \tvykro build <file.vyk> [--backend cranelift|rust] [-o output]\n\
          \tvykro target native <file.vyk>\n\
          \tvykro target wasm <file.vyk>\n\
          \tvykro new <project-name>\n\
@@ -80,6 +82,7 @@ fn print_help() {
          \tvykro fmt <file.vyk>\n\
          \tvykro lint <file.vyk>\n\
          \tvykro lsp\n\
+         \tvykro dap\n\
          \tvykro studio [project-path]\n\
          \tvykro sign-lock\n\
          \tvykro verify-lock\n\
@@ -90,95 +93,220 @@ fn print_help() {
     );
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub severity: String,
+    pub stage: String,
+    pub message: String,
+}
+
+impl CheckDiagnostic {
+    fn from_span(
+        file: &str,
+        span: crate::lexer::Span,
+        stage: &str,
+        severity: &str,
+        message: String,
+    ) -> Self {
+        Self {
+            file: file.to_string(),
+            line: span.start_line,
+            column: span.start_column,
+            end_line: span.end_line.max(span.start_line),
+            end_column: span.end_column.max(span.start_column),
+            severity: severity.to_string(),
+            stage: stage.to_string(),
+            message,
+        }
+    }
+}
+
+/// Runs real compiler front-end passes (lex -> parse -> semantic -> ownership,
+/// plus linter warnings and optional IR lowering/verification) on `source` and
+/// returns structured diagnostics without exiting the process.
+pub fn check_source(path: &Path, source: &str, include_ir: bool) -> Vec<CheckDiagnostic> {
+    let file = path.display().to_string();
+    let mut lexer = Lexer::new(source);
+    let tokens = lexer.lex();
+    if !lexer.errors().is_empty() {
+        return lexer
+            .errors()
+            .iter()
+            .map(|e| CheckDiagnostic::from_span(&file, e.span, "lex", "error", e.message.clone()))
+            .collect();
+    }
+    let (program, parse_errors) = Parser::new(tokens).parse();
+    if !parse_errors.is_empty() {
+        return parse_errors
+            .iter()
+            .map(|e| CheckDiagnostic::from_span(&file, e.span, "parse", "error", e.message.clone()))
+            .collect();
+    }
+    let mut diagnostics: Vec<CheckDiagnostic> = Vec::new();
+    let semantic_errors = Analyzer::default().analyze(&program);
+    for error in &semantic_errors {
+        diagnostics.push(CheckDiagnostic::from_span(
+            &file,
+            error.span,
+            "semantic",
+            "error",
+            error.message.clone(),
+        ));
+    }
+    let ownership_errors = ownership::analyze(&program);
+    for error in &ownership_errors {
+        diagnostics.push(CheckDiagnostic::from_span(
+            &file,
+            error.span,
+            "ownership",
+            "error",
+            error.message.clone(),
+        ));
+    }
+    for warning in lint(&program) {
+        diagnostics.push(CheckDiagnostic::from_span(
+            &file,
+            warning.span,
+            "lint",
+            "warning",
+            warning.message,
+        ));
+    }
+    if include_ir && semantic_errors.is_empty() && ownership_errors.is_empty() {
+        match lower_program(&program) {
+            Ok(mut ir) => {
+                if let Err(error) = verify(&ir) {
+                    diagnostics.push(CheckDiagnostic {
+                        file: file.clone(),
+                        line: 1,
+                        column: 1,
+                        end_line: 1,
+                        end_column: 1,
+                        severity: "error".to_string(),
+                        stage: "ir".to_string(),
+                        message: format!("IR verification failed: {error}"),
+                    });
+                }
+                optimize(&mut ir);
+            }
+            Err(error) => {
+                diagnostics.push(CheckDiagnostic {
+                    file: file.clone(),
+                    line: 1,
+                    column: 1,
+                    end_line: 1,
+                    end_column: 1,
+                    severity: "error".to_string(),
+                    stage: "ir".to_string(),
+                    message: format!("IR lowering failed: {}", error.message),
+                });
+            }
+        }
+    }
+    diagnostics
+}
+
+fn check_dispatch(args: &[String]) -> Result<(), Diagnostic> {
+    let json = args.iter().any(|arg| arg == "--json");
+    let include_ir = args.iter().any(|arg| arg == "--ir");
+    let path_arg = args.iter().find(|arg| !arg.starts_with('-'));
+    if json {
+        return check_json(path_arg.map(PathBuf::from), include_ir);
+    }
+    check(path_arg)
+}
+
+fn check_json(path: Option<PathBuf>, include_ir: bool) -> Result<(), Diagnostic> {
+    let Some(path) = path else {
+        return Err(Diagnostic::error(
+            "missing source file. Usage: vykro check --json <file.vyk>",
+        ));
+    };
+    if let Err(error) = validate_source_path(&path) {
+        let diagnostic = CheckDiagnostic {
+            file: path.display().to_string(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            severity: "error".to_string(),
+            stage: "io".to_string(),
+            message: error.message.clone(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&vec![diagnostic]).unwrap_or_else(|_| "[]".to_string())
+        );
+        return Err(error);
+    }
+    let source = std::fs::read_to_string(&path).map_err(|error| {
+        Diagnostic::error(format!("could not read '{}': {error}", path.display()))
+    })?;
+    let diagnostics = check_source(&path, &source, include_ir);
+    let rendered = serde_json::to_string(&diagnostics)
+        .map_err(|error| Diagnostic::error(format!("could not serialize diagnostics: {error}")))?;
+    println!("{rendered}");
+    let error_count = diagnostics
+        .iter()
+        .filter(|d| d.severity == "error")
+        .count();
+    if error_count > 0 {
+        return Err(Diagnostic::error(format!(
+            "check failed with {error_count} error(s)"
+        )));
+    }
+    Ok(())
+}
+
 fn check(path_arg: Option<&String>) -> Result<(), Diagnostic> {
     let path = path_arg
         .map(PathBuf::from)
         .ok_or_else(|| Diagnostic::error("missing source file. Usage: vykro check <file.vyk>"))?;
-
     validate_source_path(&path)?;
     let source = std::fs::read_to_string(&path).map_err(|error| {
         Diagnostic::error(format!("could not read '{}': {error}", path.display()))
     })?;
-
-    let mut lexer = Lexer::new(&source);
-    let tokens = lexer.lex();
-    if lexer.errors().is_empty() {
-        let (program, parse_errors) = Parser::new(tokens).parse();
-        if !parse_errors.is_empty() {
-            for error in &parse_errors {
-                eprintln!(
-                    "{}:{}:{}: {}",
-                    path.display(),
-                    error.span.start_line,
-                    error.span.start_column,
-                    error.message
-                );
-            }
-            return Err(Diagnostic::error(format!(
-                "parsing failed with {} error(s)",
-                parse_errors.len()
-            )));
-        }
-        let semantic_errors = Analyzer::default().analyze(&program);
-        if !semantic_errors.is_empty() {
-            for error in &semantic_errors {
-                eprintln!(
-                    "{}:{}:{}: {}",
-                    path.display(),
-                    error.span.start_line,
-                    error.span.start_column,
-                    error.message
-                );
-            }
-            return Err(Diagnostic::error(format!(
-                "semantic analysis failed with {} error(s)",
-                semantic_errors.len()
-            )));
-        }
-        let ownership_errors = ownership::analyze(&program);
-        if !ownership_errors.is_empty() {
-            for error in &ownership_errors {
-                eprintln!(
-                    "{}:{}:{}: {}",
-                    path.display(),
-                    error.span.start_line,
-                    error.span.start_column,
-                    error.message
-                );
-            }
-            return Err(Diagnostic::error(format!(
-                "ownership analysis failed with {} error(s)",
-                ownership_errors.len()
-            )));
-        }
-        let mut ir = lower_program(&program)
-            .map_err(|error| Diagnostic::error(format!("IR lowering failed: {}", error.message)))?;
-        verify(&ir)
-            .map_err(|error| Diagnostic::error(format!("IR verification failed: {error}")))?;
-        optimize(&mut ir);
-        println!(
-            "checked '{}' ({} bytes, {} AST items)",
-            path.display(),
-            source.len(),
-            program.items.len()
+    let diagnostics = check_source(&path, &source, false);
+    for diagnostic in &diagnostics {
+        eprintln!(
+            "{}:{}:{}: {} [{}]",
+            diagnostic.file,
+            diagnostic.line,
+            diagnostic.column,
+            diagnostic.message,
+            diagnostic.severity
         );
-        Ok(())
-    } else {
-        let errors = lexer.errors();
-        for error in errors {
-            eprintln!(
-                "{}:{}:{}: {}",
-                path.display(),
-                error.span.start_line,
-                error.span.start_column,
-                error.message
-            );
-        }
-        Err(Diagnostic::error(format!(
-            "lexical analysis failed with {} error(s)",
-            errors.len()
-        )))
     }
+    let has = |stage: &str| {
+        diagnostics
+            .iter()
+            .any(|d| d.severity == "error" && d.stage == stage)
+    };
+    if has("lex") {
+        let count = diagnostics
+            .iter()
+            .filter(|d| d.severity == "error" && d.stage == "lex")
+            .count();
+        return Err(Diagnostic::error(format!(
+            "lexical analysis failed with {count} error(s)"
+        )));
+    }
+    if has("parse") {
+        return Err(Diagnostic::error("parsing failed"));
+    }
+    if has("semantic") {
+        return Err(Diagnostic::error("semantic analysis failed"));
+    }
+    if has("ownership") {
+        return Err(Diagnostic::error("ownership analysis failed"));
+    }
+    println!("checked '{}' ({} bytes)", path.display(), source.len());
+    Ok(())
 }
 
 fn parse_source(path: &Path) -> Result<Program, Diagnostic> {
@@ -252,14 +380,20 @@ fn sign_project_lock() -> Result<(), Diagnostic> {
         .map_err(|error| Diagnostic::error(format!("could not determine project root: {error}")))?;
     let lock_path = root.join("vykro.lock");
     let lockfile = Lockfile::read(&lock_path).map_err(Diagnostic::error)?;
-    let signing_key = generate_signing_key();
-    let (signature, public_key) = sign_lockfile(&lockfile, &signing_key);
     let directory = root.join(".vpm");
     std::fs::create_dir_all(&directory).map_err(|error| {
         Diagnostic::error(format!("could not create signing directory: {error}"))
     })?;
+    let private_key_path = directory.join("private.key");
+    let existing_key = std::fs::read_to_string(&private_key_path)
+        .ok()
+        .and_then(|hex_text| hex::decode(hex_text.trim()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .map(|bytes| ed25519_dalek::SigningKey::from_bytes(&bytes));
+    let signing_key = existing_key.unwrap_or_else(generate_signing_key);
+    let (signature, public_key) = sign_lockfile(&lockfile, &signing_key);
     let private_key = signing_key.to_bytes();
-    std::fs::write(directory.join("private.key"), hex::encode(private_key))
+    std::fs::write(&private_key_path, hex::encode(private_key))
         .map_err(|error| Diagnostic::error(format!("could not write private key: {error}")))?;
     std::fs::write(directory.join("public.key"), &public_key)
         .map_err(|error| Diagnostic::error(format!("could not write public key: {error}")))?;
@@ -360,20 +494,6 @@ fn load_program(path: &Path) -> Result<Program, Diagnostic> {
             error.message
         )));
     }
-    let mut ir = lower_program(&program).map_err(|error| {
-        Diagnostic::error(format!(
-            "{}: IR lowering failed: {}",
-            path.display(),
-            error.message
-        ))
-    })?;
-    verify(&ir).map_err(|error| {
-        Diagnostic::error(format!(
-            "{}: IR verification failed: {error}",
-            path.display()
-        ))
-    })?;
-    optimize(&mut ir);
     Ok(program)
 }
 
@@ -393,8 +513,81 @@ fn execute_file(path_arg: Option<&String>) -> Result<(), Diagnostic> {
     })
 }
 
-fn build_native(path_arg: Option<&String>) -> Result<(), Diagnostic> {
-    target_native(path_arg)
+fn build_dispatch(args: &[String]) -> Result<(), Diagnostic> {
+    let mut path_arg: Option<&String> = None;
+    let mut backend = "cranelift".to_string();
+    let mut output_arg: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--backend" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    Diagnostic::error("--backend requires 'cranelift' or 'rust'")
+                })?;
+                backend = value.clone();
+                index += 2;
+            }
+            "-o" | "--output" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    Diagnostic::error("-o/--output requires a destination path")
+                })?;
+                output_arg = Some(PathBuf::from(value));
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Diagnostic::error(format!("unknown build option '{flag}'")));
+            }
+            _ => {
+                if path_arg.is_some() {
+                    return Err(Diagnostic::error(
+                        "build expects exactly one source file. Usage: vykro build <file.vyk>",
+                    ));
+                }
+                path_arg = Some(arg);
+                index += 1;
+            }
+        }
+    }
+    let path = path_arg
+        .map(PathBuf::from)
+        .ok_or_else(|| Diagnostic::error("missing source file. Usage: vykro build <file.vyk>"))?;
+    build_native_with_options(&path, &backend, output_arg.as_deref())?;
+    Ok(())
+}
+
+pub fn build_native_with_options(
+    path: &Path,
+    backend: &str,
+    output_arg: Option<&Path>,
+) -> Result<PathBuf, Diagnostic> {
+    let program = load_program(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("vykro");
+    let default_output = PathBuf::from("target")
+        .join("native")
+        .join(if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem.to_string()
+        });
+    let output = output_arg.map(Path::to_path_buf).unwrap_or(default_output);
+    let artifact = match backend {
+        "cranelift" => cranelift::build(&program, &output)
+            .map_err(|error| Diagnostic::error(error.message))?,
+        "rust" => native::build(&program, &output)
+            .map_err(|error| Diagnostic::error(error.message))?,
+        other => {
+            return Err(Diagnostic::error(format!(
+                "unknown native backend '{other}'. Available backends: cranelift (default), rust"
+            )));
+        }
+    };
+    let display_path = std::path::absolute(&artifact).unwrap_or(artifact);
+    println!("built native executable '{}'", display_path.display());
+    Ok(display_path)
 }
 
 fn target(target_arg: Option<&String>, path_arg: Option<&String>) -> Result<(), Diagnostic> {
@@ -422,21 +615,7 @@ fn target_native(path_arg: Option<&String>) -> Result<(), Diagnostic> {
     let path = path_arg
         .map(PathBuf::from)
         .ok_or_else(|| Diagnostic::error("missing source file. Usage: vykro build <file.vyk>"))?;
-    let program = load_program(&path)?;
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("vykro");
-    let output = PathBuf::from("target")
-        .join("native")
-        .join(if cfg!(windows) {
-            format!("{stem}.exe")
-        } else {
-            stem.to_string()
-        });
-    let artifact =
-        native::build(&program, &output).map_err(|error| Diagnostic::error(error.message))?;
-    println!("built native executable '{}'", artifact.display());
+    build_native_with_options(&path, "cranelift", None)?;
     Ok(())
 }
 
@@ -691,6 +870,8 @@ const terminal = document.querySelector("#terminal");
 const status = document.querySelector("#connection-status");
 const buildState = document.querySelector("#build-state");
 const copyButton = document.querySelector("#copy-button");
+const decoder = new TextDecoder();
+let instance = null;
 
 function setStatus(text, active = true) {
   status.innerHTML = `<span></span> ${text}`;
@@ -705,21 +886,35 @@ function appendLine(text, type = "") {
   terminal.scrollTop = terminal.scrollHeight;
 }
 
+function readWasmString(ptr, len) {
+  return decoder.decode(new Uint8Array(instance.exports.memory.buffer, ptr, len));
+}
+
+const env = {
+  show_i64(value) { appendLine(value.toString()); },
+  show_f64(value) { appendLine(String(Number(value.toPrecision(15)))); },
+  show_bool(value) { appendLine(value ? "true" : "false"); },
+  show_text(ptr, len) { appendLine(readWasmString(ptr, len)); },
+  fmod(a, b) { return a % b; },
+  assert_fail(ptr, len) { throw new Error(readWasmString(ptr, len)); },
+};
+
 async function runApplication() {
   runButton.classList.add("loading");
   runButton.firstElementChild.textContent = "●";
   terminal.innerHTML = "";
-  appendLine("vykro run --target web", "muted");
+  appendLine("wasm _start", "muted");
   setStatus("Starting");
 
   try {
     const response = await fetch(`./${wasmName}`);
     if (!response.ok) throw new Error(`Could not load WebAssembly module (${response.status})`);
-    const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
-    const result = instance.exports._start();
-    appendLine(`application result: ${result}`, "success");
-    buildState.textContent = "Running";
-    setStatus("Running");
+    const instantiated = await WebAssembly.instantiate(await response.arrayBuffer(), { env });
+    instance = instantiated.instance;
+    instance.exports._start();
+    appendLine("execution completed", "success");
+    buildState.textContent = "Completed";
+    setStatus("Completed");
   } catch (error) {
     appendLine(`error: ${error.message}`, "");
     buildState.textContent = "Web error";
@@ -738,7 +933,7 @@ copyButton.addEventListener("click", async () => {
 });
 
 setStatus("Ready");
-appendLine("vykro runtime initialized", "muted");
+appendLine("vykro web runtime ready", "muted");
 "##
     .replace("__VYKRO_MODULE__", stem);
     std::fs::write(output.join("app.js"), js)
@@ -1304,6 +1499,32 @@ mod tests {
         let diagnostic = result.expect_err("invalid character should fail checking");
         assert!(diagnostic.message.contains("lexical analysis failed"));
         std::fs::remove_file(path).expect("temporary source should be removable");
+    }
+
+    #[test]
+    fn check_json_diagnostics_have_positions_and_severities() {
+        let path = PathBuf::from("sample.vyk");
+        let diags = check_source(&path, "let x := 1\nwhen x { show missing_name }", false);
+        assert!(diags.iter().any(|d| d.severity == "error"));
+        let path_str = path.display().to_string();
+        assert!(diags.iter().all(|d| d.file == path_str && d.line >= 1 && d.column >= 1));
+
+        let lex_diags = check_source(&path, "let x := $", false);
+        assert_eq!(lex_diags[0].stage, "lex");
+        assert_eq!(lex_diags[0].severity, "error");
+
+        let clean = check_source(&path, "let x := 42\nshow x", false);
+        assert!(
+            clean.iter().all(|d| d.severity != "error"),
+            "expected no errors: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn run_load_program_does_not_require_typed_ir_lowering() {
+        let path = temporary_source("do answer() -> Int { give 40 + 2 }\nshow answer()");
+        assert!(load_program(&path).is_ok());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

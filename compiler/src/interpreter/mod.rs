@@ -67,6 +67,16 @@ pub struct Interpreter {
     records: HashMap<String, Record>,
     choices: HashMap<String, Choice>,
     output: Option<OutputCallback>,
+    debugger: Option<std::sync::Arc<crate::debugger::DebugController>>,
+    debug_seq: usize,
+    call_frames: Vec<DebugCallFrame>,
+}
+
+struct DebugCallFrame {
+    name: String,
+    call_line: u32,
+    call_column: u32,
+    scope_start: usize,
 }
 
 impl Interpreter {
@@ -77,12 +87,24 @@ impl Interpreter {
             records: HashMap::new(),
             choices: HashMap::new(),
             output: None,
+            debugger: None,
+            debug_seq: 0,
+            call_frames: Vec::new(),
         }
     }
 
     /// Redirects `show` output lines to a callback instead of process stdout.
     pub fn with_output(mut self, output: impl FnMut(&str) + 'static) -> Self {
         self.output = Some(Box::new(output));
+        self
+    }
+
+    /// Attaches a debugger controller that is consulted before every statement.
+    pub fn with_debugger(
+        mut self,
+        controller: std::sync::Arc<crate::debugger::DebugController>,
+    ) -> Self {
+        self.debugger = Some(controller);
         self
     }
 
@@ -105,9 +127,14 @@ impl Interpreter {
         }
         for item in &program.items {
             match item {
-                Item::Let(binding) => self.run_binding(binding, false)?,
-                Item::Const(binding) => self.run_binding(binding, false)?,
-                Item::Mut(binding) => self.run_binding(binding, true)?,
+                Item::Let(binding) | Item::Const(binding) => {
+                    self.debug_before(binding.span)?;
+                    self.run_binding(binding, false)?;
+                }
+                Item::Mut(binding) => {
+                    self.debug_before(binding.span)?;
+                    self.run_binding(binding, true)?;
+                }
                 Item::Function(function) => {
                     self.functions.insert(
                         function.name.clone(),
@@ -150,7 +177,85 @@ impl Interpreter {
         Ok(returned)
     }
 
+    fn debug_before(&mut self, span: Span) -> Result<(), RuntimeError> {
+        if let Some(controller) = self.debugger.clone() {
+            let line = span.start_line as u32;
+            let column = span.start_column as u32;
+            let seq = self.debug_seq;
+            let depth = self.call_frames.len();
+            let keep_running = controller.before_statement(line, column, depth, seq, || {
+                self.snapshot_frames(line, column)
+            });
+            if !keep_running {
+                return Err(RuntimeError::new("debug session terminated", span));
+            }
+        }
+        self.debug_seq = self.debug_seq.wrapping_add(1);
+        Ok(())
+    }
+
     fn run_statement(&mut self, statement: &Stmt) -> Result<Option<Value>, RuntimeError> {
+        let span = stmt_span(statement);
+        self.debug_before(span)?;
+        self.run_statement_inner(statement)
+    }
+
+    fn snapshot_frames(
+        &self,
+        current_line: u32,
+        current_column: u32,
+    ) -> Vec<crate::debugger::FrameSnapshot> {
+        use crate::debugger::{FrameSnapshot, VariableSnapshot, format_value, value_type_name};
+        let collect_vars = |end: usize| -> Vec<VariableSnapshot> {
+            let mut merged: std::collections::BTreeMap<&str, &Value> =
+                std::collections::BTreeMap::new();
+            for scope in self.scopes.iter().take(end) {
+                for (name, binding) in scope {
+                    merged.insert(name.as_str(), &binding.value);
+                }
+            }
+            merged
+                .into_iter()
+                .map(|(name, value)| VariableSnapshot {
+                    name: name.to_string(),
+                    type_name: value_type_name(value).to_string(),
+                    value: format_value(value),
+                })
+                .collect()
+        };
+        if self.call_frames.is_empty() {
+            return vec![FrameSnapshot {
+                name: "<top-level>".to_string(),
+                line: current_line,
+                column: current_column,
+                variables: collect_vars(self.scopes.len()),
+            }];
+        }
+        let mut frames = Vec::new();
+        for (idx, frame) in self.call_frames.iter().enumerate().rev() {
+            let is_innermost = idx + 1 == self.call_frames.len();
+            let (line, column) = if is_innermost {
+                (current_line, current_column)
+            } else {
+                let callee = &self.call_frames[idx + 1];
+                (callee.call_line, callee.call_column)
+            };
+            let var_end = if is_innermost {
+                self.scopes.len()
+            } else {
+                self.call_frames[idx + 1].scope_start
+            };
+            frames.push(FrameSnapshot {
+                name: frame.name.clone(),
+                line,
+                column,
+                variables: collect_vars(var_end),
+            });
+        }
+        frames
+    }
+
+    fn run_statement_inner(&mut self, statement: &Stmt) -> Result<Option<Value>, RuntimeError> {
         match statement {
             Stmt::Let(binding) => {
                 self.run_binding(binding, false)?;
@@ -367,6 +472,13 @@ impl Interpreter {
                     argument_values.push(self.eval(argument)?);
                 }
                 self.push_scope();
+                let scope_start = self.scopes.len() - 1;
+                self.call_frames.push(DebugCallFrame {
+                    name: name.to_string(),
+                    call_line: span.start_line as u32,
+                    call_column: span.start_column as u32,
+                    scope_start,
+                });
                 for (parameter, value) in function.function.parameters.iter().zip(argument_values) {
                     self.define(
                         parameter.name.clone(),
@@ -376,9 +488,10 @@ impl Interpreter {
                         },
                     );
                 }
-                let returned = self.run_block(&function.function.body)?;
+                let result = self.run_block(&function.function.body);
+                self.call_frames.pop();
                 self.pop_scope();
-                Ok(returned.unwrap_or(Value::Unit))
+                Ok(result?.unwrap_or(Value::Unit))
             }
             Expr::Group(expression, _) => self.eval(expression),
             Expr::Member(_, _, span) => Err(RuntimeError::new(
@@ -424,7 +537,35 @@ impl Default for Interpreter {
     }
 }
 
-fn repeat_count_span(expression: &Expr) -> Span {
+pub(crate) fn stmt_span(statement: &Stmt) -> Span {
+    match statement {
+        Stmt::Let(b) | Stmt::Const(b) | Stmt::Mut(b) => b.span,
+        Stmt::Assignment(_, _, span)
+        | Stmt::Show(_, span)
+        | Stmt::Give(_, span)
+        | Stmt::When(_, span) => *span,
+        Stmt::Expression(expr) => expr_span(expr),
+        Stmt::Repeat(r) => repeat_count_span(&r.count),
+    }
+}
+
+pub(crate) fn expr_span(expression: &Expr) -> Span {
+    match expression {
+        Expr::Integer(_, s)
+        | Expr::Float(_, s)
+        | Expr::Text(_, s)
+        | Expr::Bool(_, s)
+        | Expr::Identifier(_, s)
+        | Expr::Unary(_, _, s)
+        | Expr::Binary(_, _, _, s)
+        | Expr::Call(_, _, s)
+        | Expr::Group(_, s)
+        | Expr::Member(_, _, s)
+        | Expr::Await(_, s) => *s,
+    }
+}
+
+pub(crate) fn repeat_count_span(expression: &Expr) -> Span {
     match expression {
         Expr::Integer(_, span)
         | Expr::Float(_, span)
