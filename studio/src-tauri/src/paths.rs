@@ -141,7 +141,6 @@ pub fn find_vykro_bin() -> Option<PathBuf> {
             search_roots.push(ancestor.to_path_buf());
         }
     }
-    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ancestor in manifest_dir.ancestors() {
         search_roots.push(ancestor.to_path_buf());

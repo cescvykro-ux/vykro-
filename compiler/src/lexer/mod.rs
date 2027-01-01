@@ -619,6 +619,10 @@ when true { show 1 } otherwise { show 0 }"#,
             .expect("name token");
         assert_eq!(name.span.start_line, 2);
         assert_eq!(name.span.start_column, 3);
+        assert_eq!(name.span.end_line, 2);
+        assert_eq!(name.span.end_column, 7);
+        assert_eq!(name.span.end_column, 7);
+        assert_eq!(name.span.end_column, 7);
     }
 
     #[test]

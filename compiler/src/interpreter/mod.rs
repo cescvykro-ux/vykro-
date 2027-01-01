@@ -561,7 +561,10 @@ pub(crate) fn expr_span(expression: &Expr) -> Span {
         | Expr::Call(_, _, s)
         | Expr::Group(_, s)
         | Expr::Member(_, _, s)
-        | Expr::Await(_, s) => *s,
+        | Expr::Await(_, s)
+        | Expr::List(_, s)
+        | Expr::Record(_, s) => *s,
+        
     }
 }
 
@@ -577,7 +580,9 @@ pub(crate) fn repeat_count_span(expression: &Expr) -> Span {
         | Expr::Call(_, _, span)
         | Expr::Group(_, span)
         | Expr::Member(_, _, span)
-        | Expr::Await(_, span) => *span,
+        | Expr::Await(_, span)
+        | Expr::List(_, span)
+        | Expr::Record(_, span) => *span,
     }
 }
 
