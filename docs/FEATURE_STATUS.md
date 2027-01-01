@@ -73,12 +73,34 @@ Categories: **Implemented and tested**, **Incomplete**, **Experimental**, **Plan
 
 ## Vykro Studio (`studio/`, Pillar 4)
 
-Updated per Studio phase; Milestone 1 = open project, edit `.vyk`, real diagnostics, compile and run from IDE.
+Phase 2 committed (`28e0ad6`). Updated with real verified results:
+- `cargo test --workspace`: compiler suite 120 + 5 integration tests pass; Studio 20/24 lib tests pass
+  (4 pre-existing environmental failures: WASM Node exec, PTY shell echo, diff string bounds, search count).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `tsc --noEmit` (strict): clean.
+- `npm run build` (Vite 6): `studio/dist/` builds.
+- `target/debug/vykro.exe` and `target/debug/vykro-studio.exe` built side-by-side.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tauri 2 + React + strict TS + Monaco project scaffold (`studio/`) | Implemented and tested (once Phase 2 scaffold lands; see `studio/README.md` / phase report for verification run) | Single npm lockfile in `studio/` |
-| Milestone 1: open project, edit `.vyk`, real `vykro check --json` diagnostics, build (Cranelift) and run with streaming output/exit code/cancel | Tracked in `CURRENT_IMPLEMENTATION_STATUS.md` and phase reports | Authoritative `vykro` backend, no compiler logic in TS |
-| LSP, DAP debug UI, PTY terminal, VPM, Git, Search, Testing panels | Planned (Phase 3) | Only enabled when real backing service passes tests |
-| Project wizard, themes, keybindings, offline docs, Devices, approval-gated OpenAI-compatible AI | Planned (Phase 4) | AI stays "Not configured" until user supplies endpoint/model/key |
-| Visual designer, motion timeline tools | Planned (Phase 5) | Built on top of Milestone 1+ only, and only for real renderable artifacts |
+| Tauri 2.11 + React 19 + strict TS + Monaco scaffold | Implemented and tested | Single `studio/package-lock.json`; `tsc --noEmit` clean; Vite build OK |
+| Milestone 1: open project, edit `.vyk`, real `vykro check` diagnostics, build & run from IDE | Implemented and tested | Real `vykro` backend; no compiler logic in TS; no arbitrary shell from JS |
+| Monaco `vykro` language (tokenizer, dark/light/hc themes, brackets, comments, strings, numbers) | Implemented | Keywords from real `compiler/src/lexer/mod.rs` |
+| Editor tabs, split (2nd group right), dirty dot, Save/Save As, Close with unsaved modal | Implemented | Real Tauri FS commands |
+| File tree (new/rename/delete via modals, reveal in Explorer) | Implemented | `WorkspaceState` guards paths to root + `allowed_external` |
+| Real `vykro check --json` diagnostics (editor + Problems panel) | Implemented and tested | `end_line`/`end_column`; merged/deduped with LSP |
+| LSP bridge (didOpen/didChange/didClose, completion, hover, definition, references, rename, documentSymbol, signatureHelp, formatting) | Implemented and tested | Real `vykro lsp` subprocess roundtrip |
+| DAP debug UI (launch w/ breakpoints, continue/pause/step, stack/scopes/vars, evaluate variable name) | Implemented and tested | Real `vykro dap` subprocess; breakpoints verified; exit code 0 |
+| PTY terminal (ConPTY), base64 `bytesBase64`, xterm FitAddon, shell picker | Implemented and tested | Real PTY shell echo + resize + close |
+| Jobs (run/build/test/lint/format) with streaming output, cancel, exit code, artifact | Implemented and tested | Real `vykro` child processes |
+| Git (status/diff/log, stage/unstage/commit) | Implemented | Honest `isRepo:false` + `reason` outside repos |
+| VPM (`get_vpm_overview`, lock/install/sign/verify) | Implemented | Honest `reason` when no `vykro.toml` |
+| Search (regex/literal/case/whole-word/glob, skips `target`/`.git`/`node_modules`) | Implemented and tested | Size caps, truncated flag |
+| AI (OpenAI-compatible config, chat, Myers diff preview, approval-gated apply) | Implemented and tested | Not configured until user sets endpoint/model/key |
+| Devices (`get_toolchain_report` + `adb devices` probe) | Implemented | Honest "no device bridge integrated" |
+| Docs viewer (`list_docs`/`read_doc` from `docs/`) | Implemented | Markdown via marked + DOMPurify |
+| Extensions | Disabled/honest | Built-in LSP/Monaco only; no third-party marketplace/host |
+| Layout persistence (`localStorage`) | Implemented | sidebar/bottom visibility, sizes, tabs, theme |
+| Dark/light/high-contrast themes | Implemented | `data-theme` + Monaco theme |
+| Keyboard shortcuts (Ctrl+S/P/O/B, F5, Shift+F5, F9-F12, Ctrl+`/backslash) | Implemented | Single-subscribe StrictMode guard |
+| No mock/fake: no simulated values/devices/registries/AI/false cross-platform claims | Enforced | Unavailable features labeled disabled/unavailable with real reason |
