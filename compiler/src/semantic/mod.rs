@@ -36,6 +36,7 @@ pub struct Analyzer {
     errors: Vec<SemanticError>,
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, (Vec<ValueType>, Option<ValueType>)>,
+    current_return_type: Option<ValueType>,
 }
 
 impl Analyzer {
@@ -239,12 +240,15 @@ impl Analyzer {
                 },
             );
         }
+        let previous_return_type =
+            std::mem::replace(&mut self.current_return_type, return_type.clone());
         self.check_block(&function.body);
+        self.current_return_type = previous_return_type;
         if let Some(expected) = return_type {
-            if !block_has_give(&function.body) {
+            if expected != ValueType::Unit && !block_guarantees_return(&function.body) {
                 self.error(
                     format!(
-                        "function '{}' returns {}, but its body has no 'give' statement",
+                        "function '{}' returns {}, but not all control-flow paths return a value with 'give'",
                         function.name,
                         type_name(&expected)
                     ),
@@ -323,8 +327,20 @@ impl Analyzer {
             Stmt::Show(expression, _) => {
                 self.check_expr(expression);
             }
-            Stmt::Give(expression, _) => {
-                self.check_expr(expression);
+            Stmt::Give(expression, span) => {
+                let value_type = self.check_expr(expression);
+                if let Some(expected) = self.current_return_type.clone() {
+                    if expected != ValueType::Unit && !types_compatible(&expected, &value_type) {
+                        self.error(
+                            format!(
+                                "type mismatch: 'give' value is {}, but function returns {}",
+                                type_name(&value_type),
+                                type_name(&expected)
+                            ),
+                            *span,
+                        );
+                    }
+                }
             }
             Stmt::When(when, _) => {
                 let condition = self.check_expr(&when.condition);
@@ -459,9 +475,8 @@ impl Analyzer {
                 } else {
                     None
                 };
-                for argument in arguments {
-                    self.check_expr(argument);
-                }
+                let argument_types: Vec<ValueType> =
+                    arguments.iter().map(|argument| self.check_expr(argument)).collect();
                 if let Some(name) = function_name {
                     if let Some((parameters, return_type)) = self.functions.get(name).cloned() {
                         if arguments.len() != parameters.len() {
@@ -474,7 +489,53 @@ impl Analyzer {
                                 *span,
                             );
                         }
+                        for (index, (expected, found)) in
+                            parameters.iter().zip(argument_types.iter()).enumerate()
+                        {
+                            if !types_compatible(expected, found) {
+                                self.error(
+                                    format!(
+                                        "type mismatch: argument {} of '{}' expects {}, found {}",
+                                        index + 1,
+                                        name,
+                                        type_name(expected),
+                                        type_name(found)
+                                    ),
+                                    expr_span(&arguments[index]),
+                                );
+                            }
+                        }
                         return return_type.unwrap_or(ValueType::Unit);
+                    }
+                    if name == "assert" && self.lookup(name).is_none() {
+                        if !(1..=2).contains(&arguments.len()) {
+                            self.error(
+                                format!(
+                                    "function 'assert' expects 1 or 2 arguments, found {}",
+                                    arguments.len()
+                                ),
+                                *span,
+                            );
+                        }
+                        for (index, found) in argument_types.iter().enumerate() {
+                            let expected = if index == 0 {
+                                ValueType::Bool
+                            } else {
+                                ValueType::Text
+                            };
+                            if !types_compatible(&expected, found) {
+                                self.error(
+                                    format!(
+                                        "type mismatch: argument {} of 'assert' expects {}, found {}",
+                                        index + 1,
+                                        type_name(&expected),
+                                        type_name(found)
+                                    ),
+                                    expr_span(&arguments[index]),
+                                );
+                            }
+                        }
+                        return ValueType::Unit;
                     }
                     if self.lookup(name).is_none() {
                         self.error(format!("undefined function '{name}'"), *span);
@@ -517,13 +578,23 @@ impl Analyzer {
     }
 }
 
-fn block_has_give(block: &Block) -> bool {
-    block.statements.iter().any(|statement| {
-        matches!(statement, Stmt::Give(_, _))
-            || matches!(statement, Stmt::When(when, _) if
-                block_has_give(&when.then_block)
-                || when.otherwise.as_ref().is_some_and(block_has_give))
-    })
+fn block_guarantees_return(block: &Block) -> bool {
+    for statement in &block.statements {
+        match statement {
+            Stmt::Give(_, _) => return true,
+            Stmt::When(when, _) => {
+                if let Some(otherwise) = &when.otherwise {
+                    if block_guarantees_return(&when.then_block)
+                        && block_guarantees_return(otherwise)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn expr_span(expression: &Expr) -> Span {
@@ -669,5 +740,34 @@ mod tests {
             .filter(|error| error.message.contains("duplicate declaration"))
             .collect();
         assert_eq!(duplicates.len(), 1);
+    }
+
+    #[test]
+    fn rejects_give_type_mismatch_even_when_called() {
+        let errors = analyze("do f() -> Int { give \"hello\" }\nshow f()");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("'give' value is Text, but function returns Int")),
+            "expected give type error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn requires_give_on_every_branch_when_no_fallback_give() {
+        let errors = analyze("do f(a: Bool) -> Int { when a { give 1 } }\ndo g(a: Bool) -> Int { when a { give 1 } otherwise { give 2 } }");
+        assert_eq!(errors.len(), 1, "expected only f to fail: {errors:?}");
+        assert!(errors[0].message.contains("not all control-flow paths"));
+    }
+
+    #[test]
+    fn rejects_wrong_argument_type_and_checks_builtin_assert() {
+        let errors = analyze("do add(a: Int, b: Int) -> Int { give a + b }\nlet x := add(1, \"two\")\nassert(x == 1, \"bad\")");
+        assert_eq!(errors.len(), 1, "expected argument type error: {errors:?}");
+        assert!(errors[0].message.contains("argument 2 of 'add'"));
+
+        assert!(analyze("assert(true)\nassert(1 < 2, \"one is smaller\")").is_empty());
+        assert!(!analyze("assert(42)").is_empty());
+        assert!(!analyze("assert(true, 99)").is_empty());
     }
 }

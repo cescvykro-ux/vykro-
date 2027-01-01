@@ -59,11 +59,14 @@ struct FunctionValue {
     function: Function,
 }
 
+type OutputCallback = Box<dyn FnMut(&str)>;
+
 pub struct Interpreter {
     scopes: Vec<HashMap<String, Binding>>,
     functions: HashMap<String, FunctionValue>,
     records: HashMap<String, Record>,
     choices: HashMap<String, Choice>,
+    output: Option<OutputCallback>,
 }
 
 impl Interpreter {
@@ -73,7 +76,14 @@ impl Interpreter {
             functions: HashMap::new(),
             records: HashMap::new(),
             choices: HashMap::new(),
+            output: None,
         }
+    }
+
+    /// Redirects `show` output lines to a callback instead of process stdout.
+    pub fn with_output(mut self, output: impl FnMut(&str) + 'static) -> Self {
+        self.output = Some(Box::new(output));
+        self
     }
 
     pub fn run(mut self, program: &Program) -> Result<(), RuntimeError> {
@@ -172,10 +182,14 @@ impl Interpreter {
                 self.eval(expression)?;
                 Ok(None)
             }
-            Stmt::Show(expression, span) => {
+            Stmt::Show(expression, _) => {
                 let value = self.eval(expression)?;
-                println!("{}", value_to_text(&value));
-                let _ = span;
+                let text = value_to_text(&value);
+                if let Some(output) = self.output.as_mut() {
+                    output(&text);
+                } else {
+                    println!("{text}");
+                }
                 Ok(None)
             }
             Stmt::Give(expression, _) => Ok(Some(self.eval(expression)?)),
@@ -305,6 +319,36 @@ impl Interpreter {
                         ));
                     }
                 };
+                if name == "assert" && !self.functions.contains_key(name) {
+                    if !(1..=2).contains(&arguments.len()) {
+                        return Err(RuntimeError::new(
+                            format!(
+                                "function 'assert' expects 1 or 2 arguments, found {}",
+                                arguments.len()
+                            ),
+                            *span,
+                        ));
+                    }
+                    let condition = self.eval(&arguments[0])?;
+                    let message = if arguments.len() == 2 {
+                        match self.eval(&arguments[1])? {
+                            Value::Text(text) => text,
+                            _ => {
+                                return Err(RuntimeError::new(
+                                    "assert message must be Text",
+                                    *span,
+                                ));
+                            }
+                        }
+                    } else {
+                        "assertion failed".to_string()
+                    };
+                    return match condition {
+                        Value::Bool(true) => Ok(Value::Unit),
+                        Value::Bool(false) => Err(RuntimeError::new(message, *span)),
+                        _ => Err(RuntimeError::new("assert condition must be Bool", *span)),
+                    };
+                }
                 let function = self.functions.get(name).cloned().ok_or_else(|| {
                     RuntimeError::new(format!("undefined function '{name}'"), *span)
                 })?;
@@ -516,5 +560,24 @@ mod tests {
         let result = run("show 10 / 0");
         assert!(result.is_err());
         assert!(result.unwrap_err().message.contains("division by zero"));
+    }
+
+    #[test]
+    fn assert_builtin_passes_and_fails_with_real_message_and_output_callback() {
+        assert!(run("assert(2 + 2 == 4, \"math broken\")\nassert(true)").is_ok());
+        let err = run("let x := 3\nassert(x > 5, \"x must exceed five\")")
+            .expect_err("assert should fail");
+        assert!(err.message.contains("x must exceed five"), "got {err:?}");
+
+        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = lines.clone();
+        let mut lexer = Lexer::new("show 20 + 30\nshow \"done\"");
+        let tokens = lexer.lex();
+        let (program, _) = Parser::new(tokens).parse();
+        Interpreter::new()
+            .with_output(move |line| sink.borrow_mut().push(line.to_string()))
+            .run(&program)
+            .expect("run with output sink");
+        assert_eq!(&*lines.borrow(), &["50".to_string(), "done".to_string()]);
     }
 }

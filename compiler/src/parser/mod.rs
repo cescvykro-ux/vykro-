@@ -379,17 +379,8 @@ impl Parser {
     fn parse_expression(&mut self, minimum_precedence: u8) -> Option<Expr> {
         let mut left = self.parse_prefix()?;
 
-        while let Some((operator, precedence)) = self.binary_operator() {
-            if precedence < minimum_precedence {
-                break;
-            }
-            self.advance();
-            let right = self.parse_expression(precedence + 1)?;
-            let span = expr_span(&left);
-            left = Expr::Binary(Box::new(left), operator, Box::new(right), span);
-        }
-
         loop {
+            // Postfix calls and member access bind tighter than any binary or prefix operator.
             match self.current().kind {
                 TokenKind::LeftParen => {
                     let start = self.current().span;
@@ -408,15 +399,28 @@ impl Parser {
                         return None;
                     }
                     left = Expr::Call(Box::new(left), arguments, start);
+                    continue;
                 }
                 TokenKind::Dot => {
                     let start = self.current().span;
                     self.advance();
                     let member = self.consume_identifier("expected a member name")?;
                     left = Expr::Member(Box::new(left), member, start);
+                    continue;
                 }
-                _ => break,
+                _ => {}
             }
+
+            let Some((operator, precedence)) = self.binary_operator() else {
+                break;
+            };
+            if precedence < minimum_precedence {
+                break;
+            }
+            self.advance();
+            let right = self.parse_expression(precedence + 1)?;
+            let span = expr_span(&left);
+            left = Expr::Binary(Box::new(left), operator, Box::new(right), span);
         }
 
         Some(left)
@@ -718,4 +722,25 @@ repeat 10 times { show "Vykro" }
         assert_eq!(program.items.len(), 1);
         assert!(!errors.is_empty());
     }
+    #[test]
+    fn postfix_calls_and_members_bind_tighter_than_infix_operators() {
+        let (program, errors) = parse(
+            "do inc(n: Int) -> Int { give n + 1 }
+show inc(2) + inc(3) * 2
+show -inc(4) + 10",
+        );
+        assert!(errors.is_empty(), "unexpected parse errors: {errors:?}");
+        let Item::Statement(Stmt::Show(Expr::Binary(left, BinaryOp::Add, right, _), _)) =
+            &program.items[1]
+        else {
+            panic!("expected top-level binary show, got {:?}", program.items[1]);
+        };
+        assert!(matches!(left.as_ref(), Expr::Call(_, _, _)));
+        assert!(matches!(
+            right.as_ref(),
+            Expr::Binary(inner, BinaryOp::Multiply, _, _) if matches!(inner.as_ref(), Expr::Call(_, _, _))
+        ));
+        assert!(matches!(program.items[2], Item::Statement(Stmt::Show(Expr::Binary(_, BinaryOp::Add, _, _), _))));
+    }
+
 }
