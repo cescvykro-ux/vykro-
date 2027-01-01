@@ -4474,8 +4474,21 @@ dependencies = [
  "sha2",
  "toml 0.9.12+spec-1.1.0",
  "ureq",
+ "vykro-packages",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "vykro-packages"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "rand",
+ "serde",
+ "sha2",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
