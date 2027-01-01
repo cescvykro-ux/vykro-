@@ -1,0 +1,27 @@
+{
+  "name": "vykro",
+  "displayName": "Vykro",
+  "description": "Syntax highlighting for the Vykro programming language",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "vykro",
+        "aliases": ["Vykro", "vykro"],
+        "extensions": [".vyk"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vykro",
+        "scopeName": "source.vykro",
+        "path": "./syntaxes/vykro.tmLanguage.json"
+      }
+    ]
+  }
+}

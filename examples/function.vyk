@@ -1,0 +1,5 @@
+do calculate(a: Int, b: Int) -> Int {
+    give a + b
+}
+
+show calculate(20, 30)

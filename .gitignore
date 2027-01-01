@@ -1,0 +1,20 @@
+/target
+/target-native/
+*.pdb
+
+# Frontend dependencies and build output
+node_modules/
+studio/dist/
+studio/dist-ssr/
+*.local
+
+# Local package manager state and signing keys
+.vpm/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Preserved non-functional nested git metadata
+/compiler/.git.backup-local/

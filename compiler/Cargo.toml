@@ -1,0 +1,22 @@
+[package]
+name = "vykro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The Vykro programming language compiler"
+license = "MIT"
+
+[dependencies]
+wasm-encoder = "0.230"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"
+
+[dev-dependencies]
+wasmparser = "0.230"

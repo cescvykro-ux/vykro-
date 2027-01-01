@@ -1,0 +1,10 @@
+mut counter := 0
+repeat 3 times {
+    counter = counter + 1
+}
+
+when counter == 3 {
+    show "core test passed"
+} otherwise {
+    show "core test failed"
+}

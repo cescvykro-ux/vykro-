@@ -1,0 +1,31 @@
+{
+  "scopeName": "source.vykro",
+  "patterns": [
+    {
+      "name": "comment.line.double-slash.vykro",
+      "match": "//.*$"
+    },
+    {
+      "name": "comment.block.vykro",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "string.quoted.double.vykro",
+      "begin": "\"",
+      "end": "\""
+    },
+    {
+      "name": "constant.numeric.vykro",
+      "match": "\\b(?:0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|[0-9][0-9_]*(?:\\.[0-9_]*)?(?:[eE][+-]?[0-9]+)? )?\\b"
+    },
+    {
+      "name": "keyword.control.vykro",
+      "match": "\\b(?:let|mut|const|do|give|show|when|otherwise|repeat|times|record|choice|match|use|attempt|recover|async|await)\\b"
+    },
+    {
+      "name": "constant.language.vykro",
+      "match": "\\b(?:true|false)\\b"
+    }
+  ]
+}
