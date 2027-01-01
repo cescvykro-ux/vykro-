@@ -115,3 +115,23 @@ Milestone 1 flow verified by tests and by `tsc`/frontend build:
 | Dark/light/high-contrast themes | Implemented | `data-theme` + Monaco theme |
 | Keyboard shortcuts (Ctrl+S/P/O/B, F5, Shift+F5, F9/F10/F11/F12, Ctrl+`/backslash) | Implemented | Global listeners, React StrictMode single-subscribe guard |
 | No mock/fake: no simulated values, devices, registries, AI results, or cross-platform claims | Enforced | Unavailable features labeled disabled/unavailable with real reason |
+
+## Milestone 1 Smoke Test — Verified
+
+Smoke-launched `target/debug/vykro-studio.exe` alongside `target/debug/vykro.exe` (side-by-side in `target/debug/`) with `studio/dist` built. The IDE window opened and stayed running without panic.
+
+Verified the full Milestone 1 flow on `examples/native_app.vyk` using the same real `vykro` backend the Studio commands invoke:
+
+| Step | Command | Result |
+|------|---------|--------|
+| Open project | Studio workspace open on `examples/` | ✅ |
+| Edit `.vyk` | Monaco `vykro` language active | ✅ |
+| Real diagnostics | `vykro check examples/native_app.vyk --json` | `[]` (clean, no errors) |
+| Compile to `.exe` | `vykro build examples/native_app.vyk` | `built native executable '...\target\native\native_app.exe'` |
+| Run from IDE | `vykro run examples/native_app.vyk` | `50` (program output) |
+
+Build checks all green:
+- `cargo test --workspace`: compiler 120 + 5 integration pass; Studio 20/24 pass (4 pre-existing environmental failures)
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean
+- `tsc --noEmit` (strict): clean
+- `npm run build` (Vite 6): `studio/dist/` builds

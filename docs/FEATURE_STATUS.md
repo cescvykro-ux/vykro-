@@ -80,6 +80,7 @@ Phase 2 committed (`28e0ad6`). Updated with real verified results:
 - `tsc --noEmit` (strict): clean.
 - `npm run build` (Vite 6): `studio/dist/` builds.
 - `target/debug/vykro.exe` and `target/debug/vykro-studio.exe` built side-by-side.
+- **Milestone 1 smoke test verified**: `vykro-studio.exe` launched and stayed running; `vykro check examples/native_app.vyk --json` → `[]`; `vykro build` → real `.exe`; `vykro run` → `50`.
 
 | Feature | Status | Notes |
 |---|---|---|
